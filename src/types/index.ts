@@ -113,6 +113,8 @@ export interface WorkflowStep {
   onFail?: string | null;
   /** 重试次数 */
   retry?: number;
+  /** 并行组名称（同一组的步骤将并行执行） */
+  parallelGroup?: string;
 }
 
 /**
@@ -142,6 +144,7 @@ export interface WorkflowDefinition {
     onSuccess?: string | null;
     onFail?: string | null;
     retry?: number;
+    parallelGroup?: string;
   }>;
 }
 

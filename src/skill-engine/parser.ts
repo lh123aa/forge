@@ -81,6 +81,7 @@ export class WorkflowParser {
       onSuccess: step.onSuccess || null,
       onFail: step.onFail || null,
       retry: step.retry ?? 2,
+      parallelGroup: step.parallelGroup || undefined,
     }));
 
     return {

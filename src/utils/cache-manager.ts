@@ -14,6 +14,14 @@ export interface CacheOptions {
   maxSize?: number;
   /** 是否启用 LRU 淘汰策略 */
   enableLRU?: boolean;
+  /** 是否启用自适应 TTL */
+  adaptiveTTL?: boolean;
+  /** 自适应 TTL 上限（毫秒） */
+  maxTTL?: number;
+  /** 自适应 TTL 下限（毫秒） */
+  minTTL?: number;
+  /** TTL 调整乘数（默认 1.5） */
+  ttlMultiplier?: number;
   /** 缓存命中回调 */
   onHit?: (key: string) => void;
   /** 缓存miss回调 */
@@ -27,7 +35,9 @@ export interface CacheOptions {
  */
 interface CacheEntry<T> {
   value: T;
-  expiresAt: number; // 0 表示永不过期
+  baseTTL: number;      // 原始 TTL
+  currentTTL: number;   // 当前 TTL（可能被自适应调整）
+  expiresAt: number;    // 绝对过期时间
   accessCount: number;
   lastAccessed: number;
   createdAt: number;
@@ -70,12 +80,21 @@ export class CacheManager<T = unknown> {
   };
   /** 定期清理定时器 */
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
+  /** 自适应 TTL 的命中率历史（滑动窗口） */
+  private hitRateWindow: number[] = [];
+  /** 滑动窗口大小（最近 N 次访问的命中率） */
+  private static readonly HIT_RATE_WINDOW_SIZE = 20;
 
   constructor(options: CacheOptions = {}) {
+    const defaultTTL = options.defaultTTL ?? FIVE_MINUTES;
     this.options = {
-      defaultTTL: options.defaultTTL ?? FIVE_MINUTES,
+      defaultTTL,
       maxSize: options.maxSize ?? 1000,
       enableLRU: options.enableLRU ?? true,
+      adaptiveTTL: options.adaptiveTTL ?? true,
+      maxTTL: options.maxTTL ?? Math.max(defaultTTL * 4, ONE_HOUR),
+      minTTL: options.minTTL ?? Math.min(defaultTTL * 0.1, ONE_MINUTE),
+      ttlMultiplier: options.ttlMultiplier ?? 1.5,
       onHit: options.onHit ?? (() => { /* empty callback */ }),
       onMiss: options.onMiss ?? (() => { /* empty callback */ }),
       onExpire: options.onExpire ?? (() => { /* empty callback */ }),
@@ -96,8 +115,8 @@ export class CacheManager<T = unknown> {
    * 设置缓存
    */
   set(key: string, value: T, ttl?: number): void {
-    const expiresAt = ttl === 0 ? 0 : (ttl ?? this.options.defaultTTL);
-    const absoluteExpiry = expiresAt > 0 ? Date.now() + expiresAt : 0;
+    const baseTTL = ttl ?? this.options.defaultTTL;
+    const currentTTL = baseTTL;
 
     // 检查是否需要淘汰
     if (this.options.maxSize > 0 && this.cache.size >= this.options.maxSize) {
@@ -106,13 +125,15 @@ export class CacheManager<T = unknown> {
 
     this.cache.set(key, {
       value,
-      expiresAt: absoluteExpiry,
+      baseTTL,
+      currentTTL,
+      expiresAt: baseTTL > 0 ? Date.now() + baseTTL : 0,
       accessCount: 0,
       lastAccessed: Date.now(),
       createdAt: Date.now(),
     });
 
-    logger.debug('Cache set', { key, ttl: expiresAt });
+    logger.debug('Cache set', { key, baseTTL, currentTTL });
   }
 
   /**
@@ -120,9 +141,10 @@ export class CacheManager<T = unknown> {
    */
   get(key: string): T | undefined {
     const entry = this.cache.get(key);
-    
+
     if (!entry) {
       this.stats.misses++;
+      this.recordHitRate(0);
       this.options.onMiss(key);
       logger.debug('Cache miss', { key });
       return undefined;
@@ -132,6 +154,7 @@ export class CacheManager<T = unknown> {
     if (entry.expiresAt > 0 && Date.now() > entry.expiresAt) {
       this.cache.delete(key);
       this.stats.expirations++;
+      this.recordHitRate(0);
       this.options.onExpire(key, entry.value);
       this.options.onMiss(key);
       logger.debug('Cache expired', { key });
@@ -142,15 +165,21 @@ export class CacheManager<T = unknown> {
     entry.accessCount++;
     entry.lastAccessed = Date.now();
 
+    // 自适应 TTL：每次访问都重新评估 TTL
+    if (this.options.adaptiveTTL) {
+      this.adjustEntryTTL(entry);
+    }
+
     // LRU: 移到最新位置
     if (this.options.enableLRU) {
       this.cache.set(key, entry);
     }
 
     this.stats.hits++;
+    this.recordHitRate(1);
     this.options.onHit(key);
-    logger.debug('Cache hit', { key });
-    
+    logger.debug('Cache hit', { key, currentTTL: entry.currentTTL });
+
     return entry.value;
   }
 
@@ -238,6 +267,60 @@ export class CacheManager<T = unknown> {
   }
 
   /**
+   * 记录命中率到滑动窗口
+   */
+  private recordHitRate(hit: 0 | 1): void {
+    this.hitRateWindow.push(hit);
+    if (this.hitRateWindow.length > CacheManager.HIT_RATE_WINDOW_SIZE) {
+      this.hitRateWindow.shift();
+    }
+  }
+
+  /**
+   * 获取当前滑动窗口内的命中率
+   */
+  private getCurrentHitRate(): number {
+    if (this.hitRateWindow.length === 0) return 0;
+    const sum = this.hitRateWindow.reduce((a, b) => a + b, 0);
+    return sum / this.hitRateWindow.length;
+  }
+
+  /**
+   * 自适应调整条目的 TTL
+   * - 命中率 > 80% → 延长 TTL（热点数据）
+   * - 命中率 < 20% → 缩短 TTL（冷数据）
+   */
+  private adjustEntryTTL(entry: CacheEntry<T>): void {
+    const hitRate = this.getCurrentHitRate();
+
+    if (hitRate > 0.8) {
+      // 热点数据：延长 TTL，但不超过 maxTTL
+      const newTTL = Math.min(
+        entry.currentTTL * this.options.ttlMultiplier,
+        this.options.maxTTL
+      );
+      entry.currentTTL = newTTL;
+      entry.expiresAt = Date.now() + newTTL;
+      logger.debug('Adaptive TTL extended', {
+        hitRate: hitRate.toFixed(2),
+        newTTL,
+      });
+    } else if (hitRate < 0.2 && entry.currentTTL > this.options.minTTL) {
+      // 冷数据：缩短 TTL，但不低于 minTTL
+      const newTTL = Math.max(
+        entry.currentTTL / this.options.ttlMultiplier,
+        this.options.minTTL
+      );
+      entry.currentTTL = newTTL;
+      entry.expiresAt = Date.now() + newTTL;
+      logger.debug('Adaptive TTL shortened', {
+        hitRate: hitRate.toFixed(2),
+        newTTL,
+      });
+    }
+  }
+
+  /**
    * 获取缓存统计
    */
   getStats(): CacheStats {
@@ -259,6 +342,7 @@ export class CacheManager<T = unknown> {
       evictions: 0,
       expirations: 0,
     };
+    this.hitRateWindow = [];
   }
 
   /**
@@ -362,34 +446,44 @@ export function createCache<T>(options?: CacheOptions): CacheManager<T> {
 
 /**
  * 创建结果缓存（用于 Skill 执行结果）
+ * 启用自适应 TTL：热点结果（如热门模板）延长缓存
  */
 export function createResultCache(): CacheManager {
   return new CacheManager({
     defaultTTL: TEN_MINUTES,
     maxSize: 500,
     enableLRU: true,
+    adaptiveTTL: true,
+    maxTTL: TEN_MINUTES * 4,
+    minTTL: ONE_MINUTE,
   });
 }
 
 /**
  * 创建知识库搜索缓存
+ * 启用自适应 TTL：热门搜索词延长缓存
  */
 export function createSearchCache(): CacheManager {
   return new CacheManager({
     defaultTTL: THIRTY_MINUTES,
     maxSize: 200,
     enableLRU: true,
+    adaptiveTTL: true,
+    maxTTL: THIRTY_MINUTES * 2,
+    minTTL: FIVE_MINUTES,
   });
 }
 
 /**
  * 创建模板缓存
+ * 禁用自适应 TTL：模板相对稳定，不需要动态调整
  */
 export function createTemplateCache(): CacheManager {
   return new CacheManager({
     defaultTTL: ONE_HOUR,
     maxSize: 100,
-    enableLRU: false, // 模板不需要 LRU
+    enableLRU: false,
+    adaptiveTTL: false,
   });
 }
 

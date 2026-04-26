@@ -1,7 +1,7 @@
 // 工作流执行器 - 按步骤执行工作流，支持进度回调
 
 import { createLogger } from '../utils/logger.js';
-import type { SkillInput, SkillOutput, Workflow, WorkflowExecution } from '../types/index.js';
+import type { SkillInput, SkillOutput, Workflow, WorkflowExecution, WorkflowStep } from '../types/index.js';
 import { SkillRegistry } from './registry.js';
 import { SkillExecutor } from './executor.js';
 import { WorkflowParser } from './parser.js';
@@ -52,6 +52,8 @@ export interface WorkflowExecutorOptions {
   enableQualityGate?: boolean;
   /** 质量门禁检查点 */
   gateCheckpoints?: GateCheckpoint[];
+  /** 最大并行数（同一并行组的最大并发数） */
+  maxParallel?: number;
 }
 
 /**
@@ -61,6 +63,7 @@ const defaultOptions = {
   defaultTimeout: 60000,
   maxRetries: 3,
   autoSaveState: true,
+  maxParallel: 3,
 };
 
 /**
@@ -157,6 +160,86 @@ export class WorkflowExecutor {
 
         execution.currentStep = currentStepName;
 
+        // 检查是否需要并行执行
+        if (step.parallelGroup) {
+          // 找到同一并行组的所有步骤
+          const groupSteps = workflow.steps.filter(s => s.parallelGroup === step.parallelGroup);
+
+          logger.debug(`Executing parallel group "${step.parallelGroup}" with ${groupSteps.length} steps`);
+
+          // 触发进度回调 - 并行组开始
+          this.notifyProgress({
+            stepName: `parallel:${step.parallelGroup}`,
+            stepIndex,
+            totalSteps,
+            status: 'started',
+            message: `开始并行执行组: ${step.parallelGroup}`,
+            timestamp: Date.now(),
+          });
+
+          // 通知可视化观察者 - 并行组开始
+          workflowObserver.stepStarted(input.traceId, stepIndex, `parallel:${step.parallelGroup}`);
+
+          // 执行并行组
+          const groupResult = await this.executeParallelGroup(
+            groupSteps,
+            currentInput,
+            input.traceId,
+            step.parallelGroup
+          );
+
+          // 合并所有步骤的上下文
+          for (const [stepName, result] of groupResult.results) {
+            if (result.code === 200 && result.data) {
+              currentInput = this.mergeContext(currentInput, result.data);
+            }
+            execution.stepsExecuted.push(stepName);
+          }
+
+          // 处理并行组结果
+          if (!groupResult.success) {
+            // 找到失败的步骤
+            let failedStep = '';
+            for (const [stepName, result] of groupResult.results) {
+              if (result.code !== 200) {
+                failedStep = stepName;
+                break;
+              }
+            }
+
+            // 使用第一个步骤的 onFail
+            const failTarget = step.onFail;
+            if (failTarget) {
+              currentStepName = failTarget;
+            } else {
+              return {
+                code: 400,
+                data: { execution },
+                message: `Parallel group "${step.parallelGroup}" failed at step "${failedStep}"`,
+              };
+            }
+            stepIndex++;
+            continue;
+          }
+
+          // 并行组成功，使用第一个步骤的 onSuccess
+          currentStepName = step.onSuccess ?? null;
+
+          // 触发进度回调 - 并行组完成
+          this.notifyProgress({
+            stepName: currentStepName || 'completed',
+            stepIndex,
+            totalSteps,
+            status: 'success',
+            message: `并行组 "${step.parallelGroup}" 执行成功`,
+            timestamp: Date.now(),
+          });
+
+          stepIndex++;
+          continue;
+        }
+
+        // 单步执行（非并行）
         // 触发进度回调 - 步骤开始
         this.notifyProgress({
           stepName: currentStepName,
@@ -739,6 +822,125 @@ export class WorkflowExecutor {
         });
       }
     }
+  }
+
+  /**
+   * 构建并行组
+   * 将步骤按 parallelGroup 分组，无 parallelGroup 的步骤单独执行
+   */
+  private buildParallelGroups(steps: WorkflowStep[]): Map<string | null, WorkflowStep[]> {
+    const groups = new Map<string | null, WorkflowStep[]>();
+
+    for (const step of steps) {
+      const groupName = step.parallelGroup ?? null;
+      if (!groups.has(groupName)) {
+        groups.set(groupName, []);
+      }
+      groups.get(groupName)!.push(step);
+    }
+
+    return groups;
+  }
+
+  /**
+   * 执行并行组
+   * 同一组的步骤并发执行，等待所有完成
+   */
+  private async executeParallelGroup(
+    groupSteps: WorkflowStep[],
+    baseInput: SkillInput,
+    traceId: string,
+    groupName: string | null
+  ): Promise<{ success: boolean; results: Map<string, SkillOutput>; context: SkillInput }> {
+    const results = new Map<string, SkillOutput>();
+    const maxParallel = this.options.maxParallel ?? 3;
+
+    logger.debug(`Executing parallel group "${groupName ?? 'default'}" with ${groupSteps.length} steps`);
+
+    // 分批执行，控制并发数
+    for (let i = 0; i < groupSteps.length; i += maxParallel) {
+      const batch = groupSteps.slice(i, i + maxParallel);
+      const batchPromises = batch.map(async (step) => {
+        const stepIndex = i + batch.indexOf(step);
+        const stepName = step.skill;
+
+        // 通知步骤开始
+        workflowObserver.stepStarted(traceId, stepIndex, stepName);
+
+        this.notifyProgress({
+          stepName,
+          stepIndex,
+          totalSteps: groupSteps.length,
+          status: 'started',
+          message: `开始执行: ${stepName}`,
+          timestamp: Date.now(),
+        });
+
+        try {
+          const stepInput = this.buildStepInput(baseInput, step.params || {});
+          const result = await this.executor.execute(stepName, stepInput, {
+            timeout: this.options.defaultTimeout,
+            maxRetries: step.retry,
+          });
+
+          workflowObserver.stepCompleted(traceId, stepIndex, stepName, result.data as Record<string, unknown>);
+          results.set(stepName, result);
+
+          this.notifyProgress({
+            stepName,
+            stepIndex,
+            totalSteps: groupSteps.length,
+            status: 'success',
+            output: result,
+            message: result.message,
+            timestamp: Date.now(),
+          });
+
+          return { step, result, success: result.code === 200 };
+        } catch (error) {
+          const errorMsg = error instanceof Error ? error.message : String(error);
+          workflowObserver.stepFailed(traceId, stepIndex, stepName, errorMsg);
+          results.set(stepName, {
+            code: 500,
+            data: {},
+            message: errorMsg,
+          });
+
+          this.notifyProgress({
+            stepName,
+            stepIndex,
+            totalSteps: groupSteps.length,
+            status: 'failed',
+            message: errorMsg,
+            timestamp: Date.now(),
+          });
+
+          return { step, result: null, success: false, error: errorMsg };
+        }
+      });
+
+      const batchResults = await Promise.all(batchPromises);
+
+      // 如果批次中有失败，确定是否继续
+      const failedSteps = batchResults.filter((r) => !r.success);
+      if (failedSteps.length > 0) {
+        // 有一个失败，整个组视为失败
+        return {
+          success: false,
+          results,
+          context: baseInput,
+        };
+      }
+
+      // 合并上下文
+      for (const { result } of batchResults) {
+        if (result && result.data) {
+          baseInput = this.mergeContext(baseInput, result.data);
+        }
+      }
+    }
+
+    return { success: true, results, context: baseInput };
   }
 
   /**

@@ -14,16 +14,120 @@ import type {
 const logger = createLogger('WorkflowObserver');
 
 /**
+ * 可视化事件类型
+ */
+export type VisualizationEventType =
+  | 'started'
+  | 'stepStarted'
+  | 'stepCompleted'
+  | 'stepFailed'
+  | 'paused'
+  | 'resumed'
+  | 'completed'
+  | 'failed'
+  | 'parallelStarted'
+  | 'parallelCompleted'
+  | 'parallelFailed'
+  | 'snapshot';
+
+/**
+ * 默认启用的事件类型
+ */
+const defaultEnabledEvents: VisualizationEventType[] = [
+  'started',
+  'stepStarted',
+  'stepCompleted',
+  'stepFailed',
+  'paused',
+  'resumed',
+  'completed',
+  'failed',
+  'parallelStarted',
+  'parallelCompleted',
+  'parallelFailed',
+  'snapshot',
+];
+
+/**
  * 工作流可视化观察者
  * 发布工作流执行事件供前端可视化使用
+ * 支持按事件类型过滤，减少不必要的网络流量
  */
 export class WorkflowObserver extends EventEmitter {
   private connections: Map<string, WorkflowVisualizationState> = new Map();
+  /** 启用的过滤事件类型 */
+  private enabledEventTypes: Set<VisualizationEventType>;
+  /** 是否启用过滤 */
+  private filteringEnabled = false;
 
   constructor() {
     super();
     // 设置最大监听器数量
     this.setMaxListeners(100);
+    // 默认启用所有事件类型（兼容旧行为）
+    this.enabledEventTypes = new Set(defaultEnabledEvents);
+  }
+
+  /**
+   * 设置过滤模式
+   * @param enabled 是否启用过滤
+   * @param eventTypes 要过滤的事件类型（如果不指定，使用默认）
+   */
+  setEventFilter(enabled: boolean, eventTypes?: VisualizationEventType[]): void {
+    this.filteringEnabled = enabled;
+    if (eventTypes) {
+      this.enabledEventTypes = new Set(eventTypes);
+    }
+    logger.debug('Event filter updated', {
+      filteringEnabled: enabled,
+      enabledTypes: Array.from(this.enabledEventTypes),
+    });
+  }
+
+  /**
+   * 启用特定事件类型
+   */
+  enableEventType(...types: VisualizationEventType[]): void {
+    for (const type of types) {
+      this.enabledEventTypes.add(type);
+    }
+  }
+
+  /**
+   * 禁用特定事件类型
+   */
+  disableEventType(...types: VisualizationEventType[]): void {
+    for (const type of types) {
+      this.enabledEventTypes.delete(type);
+    }
+  }
+
+  /**
+   * 获取当前启用的所有事件类型
+   */
+  getEnabledEventTypes(): VisualizationEventType[] {
+    return Array.from(this.enabledEventTypes);
+  }
+
+  /**
+   * 检查事件类型是否被过滤
+   */
+  private isEventFiltered(type: string): boolean {
+    if (!this.filteringEnabled) {
+      return false; // 过滤未启用，放行所有事件
+    }
+    return !this.enabledEventTypes.has(type as VisualizationEventType);
+  }
+
+  /**
+   * 发出过滤后的事件
+   */
+  private emitFilteredEvent(event: WorkflowVisualizationEvent): void {
+    if (this.isEventFiltered(event.type)) {
+      logger.debug('Event filtered out', { type: event.type });
+      return;
+    }
+    this.emit('event', event);
   }
 
   /**
@@ -121,7 +225,7 @@ export class WorkflowObserver extends EventEmitter {
     this.connections.set(traceId, state);
 
     // 发布开始事件
-    this.emit('event', {
+    this.emitFilteredEvent({
       type: 'started',
       payload: {
         workflowName,
@@ -167,7 +271,7 @@ export class WorkflowObserver extends EventEmitter {
     state.currentStep = stepName;
     state.lastUpdateTime = Date.now();
 
-    this.emit('event', {
+    this.emitFilteredEvent({
       type: 'step-started',
       payload: { stepName, stepIndex, nodeId },
     } as WorkflowVisualizationEvent);
@@ -179,7 +283,7 @@ export class WorkflowObserver extends EventEmitter {
    * 步骤进度更新
    */
   stepProgress(traceId: string, stepName: string, progress: number, message?: string): void {
-    this.emit('event', {
+    this.emitFilteredEvent({
       type: 'step-progress',
       payload: { stepName, progress, message },
     } as WorkflowVisualizationEvent);
@@ -214,7 +318,7 @@ export class WorkflowObserver extends EventEmitter {
 
     state.lastUpdateTime = Date.now();
 
-    this.emit('event', {
+    this.emitFilteredEvent({
       type: 'step-completed',
       payload: { stepName, stepIndex, nodeId, output },
     } as WorkflowVisualizationEvent);
@@ -240,7 +344,7 @@ export class WorkflowObserver extends EventEmitter {
 
     state.lastUpdateTime = Date.now();
 
-    this.emit('event', {
+    this.emitFilteredEvent({
       type: 'step-failed',
       payload: { stepName, stepIndex, nodeId, error },
     } as WorkflowVisualizationEvent);
@@ -263,7 +367,7 @@ export class WorkflowObserver extends EventEmitter {
 
     state.lastUpdateTime = Date.now();
 
-    this.emit('event', {
+    this.emitFilteredEvent({
       type: 'step-skipped',
       payload: { stepName, stepIndex, reason },
     } as WorkflowVisualizationEvent);
@@ -281,7 +385,7 @@ export class WorkflowObserver extends EventEmitter {
     state.paused = true;
     state.lastUpdateTime = Date.now();
 
-    this.emit('event', {
+    this.emitFilteredEvent({
       type: 'paused',
       payload: { atStep, reason },
     } as WorkflowVisualizationEvent);
@@ -297,7 +401,7 @@ export class WorkflowObserver extends EventEmitter {
     state.paused = false;
     state.lastUpdateTime = Date.now();
 
-    this.emit('event', {
+    this.emitFilteredEvent({
       type: 'resumed',
       payload: { atStep },
     } as WorkflowVisualizationEvent);
@@ -320,7 +424,7 @@ export class WorkflowObserver extends EventEmitter {
 
     state.lastUpdateTime = Date.now();
 
-    this.emit('event', {
+    this.emitFilteredEvent({
       type: 'completed',
       payload: { workflowName, success, totalDuration },
     } as WorkflowVisualizationEvent);
@@ -399,7 +503,7 @@ export class WorkflowObserver extends EventEmitter {
   private emitSnapshot(traceId: string): void {
     const snapshot = this.getSnapshot(traceId);
     if (snapshot) {
-      this.emit('event', {
+      this.emitFilteredEvent({
         type: 'snapshot',
         payload: snapshot,
       } as WorkflowVisualizationEvent);
@@ -415,7 +519,7 @@ export class WorkflowObserver extends EventEmitter {
 
     const node = state.nodes.get(nodeId);
     if (node) {
-      this.emit('event', {
+      this.emitFilteredEvent({
         type: 'node-updated',
         payload: node,
       } as WorkflowVisualizationEvent);
