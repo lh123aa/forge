@@ -8,7 +8,7 @@ _需求闭环 • Skill 插件化 • 自我学习 • 观察者迭代_
 
 [![Node.js](https://img.shields.io/badge/Node.js-18+-green?style=flat-square)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.3-blue?style=flat-square)](https://www.typescriptlang.org/)
-[![License](https://img.shields.io/badge/License-MIT-orange?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange?style=flat-square)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-1.0-purple?style=flat-square)](https://modelcontextprotocol.io/)
 
 [English](README.md) | [中文文档](README_CN.md)
@@ -382,7 +382,7 @@ A: 在配置文件的 `skills.disabled` 数组中添加技能名称。
 
 ## 📄 许可证
 
-[MIT License](LICENSE) - 请随意使用和修改
+[PolyForm Noncommercial License 1.0.0](LICENSE) - 可免费用于非商业用途（使用与修改）；任何商业用途需另行取得作者书面授权
 
 ---
 
