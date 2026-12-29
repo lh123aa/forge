@@ -8,7 +8,7 @@ _Requirement Loop • Skill Plugin System • Self-Learning • Observer Iterati
 
 [![Node.js](https://img.shields.io/badge/Node.js-18+-green?style=flat-square)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.3-blue?style=flat-square)](https://www.typescriptlang.org/)
-[![License](https://img.shields.io/badge/License-MIT-orange?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange?style=flat-square)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-1.0-purple?style=flat-square)](https://modelcontextprotocol.io/)
 
 [English](README.md) | [中文文档](README_CN.md)
@@ -382,7 +382,7 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 
 ## 📄 License
 
-[MIT License](LICENSE) - Feel free to use and modify.
+[PolyForm Noncommercial License 1.0.0](LICENSE) - Free to use and modify for non-commercial purposes only; commercial use requires a separate written license from the author.
 
 ---
 
